@@ -124,5 +124,27 @@ class RuleEvaluatorTest {
         val decision = RuleEvaluator.evaluate(snap(wifiEnabled = false, wifiConnected = false, ssid = null), config)
         assertNull(decision.matchedRuleId)
         assertEquals(VpnTarget.Vpn("sfa"), decision.target)
+        assertEquals(3_000L, decision.debounceMs)
+    }
+
+    @Test
+    fun `respects custom defaultDebounceSeconds including zero and clamps negative`() {
+        val zeroConfig = AutomationConfig(
+            defaultTarget = VpnTarget.Vpn("sfa"),
+            defaultDebounceSeconds = 0,
+        )
+        assertEquals(0L, RuleEvaluator.evaluate(snap(), zeroConfig).debounceMs)
+
+        val customConfig = AutomationConfig(
+            defaultTarget = VpnTarget.Vpn("sfa"),
+            defaultDebounceSeconds = 10,
+        )
+        assertEquals(10_000L, RuleEvaluator.evaluate(snap(), customConfig).debounceMs)
+
+        val negativeConfig = AutomationConfig(
+            defaultTarget = VpnTarget.Vpn("sfa"),
+            defaultDebounceSeconds = -5,
+        )
+        assertEquals(0L, RuleEvaluator.evaluate(snap(), negativeConfig).debounceMs)
     }
 }

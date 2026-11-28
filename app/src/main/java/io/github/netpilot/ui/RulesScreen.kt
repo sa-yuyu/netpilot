@@ -48,6 +48,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -135,7 +136,9 @@ fun RulesScreen(
             DefaultRuleCard(
                 modifier = Modifier.animateItem(),
                 defaultTarget = config.defaultTarget,
+                defaultDebounceSeconds = config.defaultDebounceSeconds,
                 onSelectTarget = { app.configRepository.setDefaultTarget(it) },
+                onSelectDebounceSeconds = { app.configRepository.setDefaultDebounceSeconds(it) },
             )
         }
     }
@@ -236,17 +239,23 @@ private fun RuleCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DefaultRuleCard(
     modifier: Modifier = Modifier,
     defaultTarget: VpnTarget,
+    defaultDebounceSeconds: Int,
     onSelectTarget: (VpnTarget) -> Unit,
+    onSelectDebounceSeconds: (Int) -> Unit,
 ) {
     val options = listOf(
         VpnTarget.Vpn("sfa") to "开启",
         VpnTarget.None to "关闭",
         VpnTarget.Keep to "保持",
     )
+    val presetDebounces = listOf(0, 2, 3, 5, 10)
+    val isCustomDebounce = defaultDebounceSeconds !in presetDebounces
+    var showCustomDebounceDialog by remember { mutableStateOf(false) }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -310,7 +319,74 @@ private fun DefaultRuleCard(
                     }
                 }
             }
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "防抖延迟",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    presetDebounces.forEach { sec ->
+                        FilterChip(
+                            selected = defaultDebounceSeconds == sec,
+                            onClick = { onSelectDebounceSeconds(sec) },
+                            label = { Text("${sec}s") },
+                        )
+                    }
+                    FilterChip(
+                        selected = isCustomDebounce,
+                        onClick = { showCustomDebounceDialog = true },
+                        label = {
+                            Text(if (isCustomDebounce) "自定义 ${defaultDebounceSeconds}s" else "自定义")
+                        },
+                    )
+                }
+            }
         }
+    }
+
+    if (showCustomDebounceDialog) {
+        var inputText by remember(defaultDebounceSeconds) {
+            mutableStateOf(defaultDebounceSeconds.toString())
+        }
+        AlertDialog(
+            onDismissRequest = { showCustomDebounceDialog = false },
+            title = { Text("默认规则防抖延迟") },
+            text = {
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { input -> inputText = input.filter { it.isDigit() } },
+                    label = { Text("秒数（>= 0）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val sec = (inputText.toIntOrNull() ?: defaultDebounceSeconds).coerceAtLeast(0)
+                        onSelectDebounceSeconds(sec)
+                        showCustomDebounceDialog = false
+                    },
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomDebounceDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 
@@ -398,8 +474,8 @@ private fun RuleEditorDialog(
 ) {
     val scope = rememberCoroutineScope()
 
-    var name by remember { mutableStateOf(initial.name) }
-    var condKind by remember {
+    var name by remember(initial.id) { mutableStateOf(initial.name) }
+    var condKind by remember(initial.id) {
         mutableStateOf(
             when (initial.condition) {
                 is WifiCondition.SsidIn -> ConditionKind.SSID_IN
@@ -408,17 +484,17 @@ private fun RuleEditorDialog(
             },
         )
     }
-    var ssids by remember {
+    var ssids by remember(initial.id) {
         mutableStateOf(
             (initial.condition as? WifiCondition.SsidIn)?.ssids.orEmpty(),
         )
     }
-    var newSsidText by remember { mutableStateOf("") }
-    var target by remember { mutableStateOf(initial.target) }
-    var debounceText by remember { mutableStateOf(initial.debounceSeconds.toString()) }
+    var newSsidText by remember(initial.id) { mutableStateOf("") }
+    var target by remember(initial.id) { mutableStateOf(initial.target) }
+    var debounceText by remember(initial.id) { mutableStateOf(initial.debounceSeconds.toString()) }
 
-    var savedWifiList by remember { mutableStateOf<List<String>?>(null) }
-    var savedWifiError by remember { mutableStateOf<String?>(null) }
+    var savedWifiList by remember(initial.id) { mutableStateOf<List<String>?>(null) }
+    var savedWifiError by remember(initial.id) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

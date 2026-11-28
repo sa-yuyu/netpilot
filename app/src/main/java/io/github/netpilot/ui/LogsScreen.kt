@@ -46,12 +46,22 @@ fun LogsScreen(
             )
         }
     } else {
+        val keyedLogs = remember(logs) {
+            val seenCounts = HashMap<String, Int>(logs.size)
+            logs.map { entry ->
+                val base = "${entry.timestampMs}_${entry.action}_${entry.outcome}"
+                val count = seenCounts.getOrDefault(base, 0)
+                seenCounts[base] = count + 1
+                val uniqueKey = if (count == 0) base else "${base}_$count"
+                uniqueKey to entry
+            }
+        }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(logs) { entry ->
+            items(keyedLogs, key = { it.first }) { (_, entry) ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -65,6 +65,7 @@ data class Rule(
 data class AutomationConfig(
     val rules: List<Rule> = emptyList(),
     val defaultTarget: VpnTarget = VpnTarget.Vpn("sfa"),
+    val defaultDebounceSeconds: Int = 3,
     val takeoverUnknownVpn: Boolean = false,
     val automationEnabled: Boolean = false,
     val startOnBoot: Boolean = false,

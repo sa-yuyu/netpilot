@@ -5,7 +5,6 @@ package io.github.netpilot.engine
  */
 object RuleEvaluator {
     private const val DEFAULT_RULE_NAME = "默认规则"
-    private const val DEFAULT_DEBOUNCE_MS = 3_000L
 
     fun evaluate(snapshot: EnvSnapshot, config: AutomationConfig): RuleDecision {
         for (rule in config.rules) {
@@ -23,7 +22,7 @@ object RuleEvaluator {
             matchedRuleId = null,
             matchedRuleName = DEFAULT_RULE_NAME,
             target = config.defaultTarget,
-            debounceMs = DEFAULT_DEBOUNCE_MS,
+            debounceMs = config.defaultDebounceSeconds.coerceAtLeast(0) * 1_000L,
         )
     }
 

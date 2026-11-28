@@ -120,7 +120,10 @@ class AutoVpnRootService : RootService() {
                 currentConfig = merged
                 saveTextFile(DAEMON_CONFIG_FILE, json.encodeToString(merged))
             }
-            Log.d(TAG, "updateConfig applied: rules=${merged.rules.size}, debounces=${merged.rules.map { it.debounceSeconds }}")
+            Log.d(
+                TAG,
+                "updateConfig applied: rules=${merged.rules.size}, debounces=${merged.rules.map { it.debounceSeconds }}, defaultDebounce=${merged.defaultDebounceSeconds}",
+            )
             daemonScope.launch {
                 reconciler.onConfigChanged(merged)
             }

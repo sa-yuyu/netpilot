@@ -105,6 +105,9 @@ class ConfigRepository(context: Context) {
 
     fun setDefaultTarget(target: VpnTarget) = update { it.copy(defaultTarget = target) }
 
+    fun setDefaultDebounceSeconds(seconds: Int) =
+        update { it.copy(defaultDebounceSeconds = seconds.coerceAtLeast(0)) }
+
     fun setTakeoverUnknownVpn(takeover: Boolean) = update { it.copy(takeoverUnknownVpn = takeover) }
 
     fun setAutomationEnabled(enabled: Boolean) = update { it.copy(automationEnabled = enabled) }

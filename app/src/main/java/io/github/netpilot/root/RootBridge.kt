@@ -471,6 +471,18 @@ class RootBridge(
         }
     }
 
+    suspend fun refreshStatusOnce() = withContext(Dispatchers.IO) {
+        val hadBinder = rootService?.asBinder()?.isBinderAlive == true
+        val svc = rootService?.takeIf { it.asBinder().isBinderAlive }
+            ?: awaitService(timeoutMs = 1_000L)
+            ?: return@withContext
+        runCatching { applyStatusJson(svc.statusJson) }
+            .onFailure { Log.w(TAG, "refreshStatusOnce failed", it) }
+        if (!hadBinder) {
+            releaseHeadlessBinderIfUnwanted(svc)
+        }
+    }
+
     private suspend fun releaseHeadlessBinderIfUnwanted(svc: IAutoVpnRoot) {
         if (synchronized(lock) { uiBoundWanted }) return
         var oldRaw: IBinder? = null
