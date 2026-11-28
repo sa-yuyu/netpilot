@@ -64,3 +64,22 @@ signing.keyPassword=your_key_password
 # 构建 Release APK（已启用 R8 混淆与资源压缩）
 ./gradlew :app:assembleRelease :app:lintVitalRelease
 ```
+
+## GitHub Actions 自动构建与发布
+
+- **CI（`.github/workflows/ci.yml`）**：每次推送或 PR 到 `main` 时自动运行 `:engine:test`、`:app:assembleDebug`、`:app:lintDebug` 并上传 Debug APK Artifact。
+- **Release（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发 `workflow_dispatch` 时构建 Release APK 并生成 `SHA256SUMS.txt`；携带版本标签时自动创建 GitHub Release。
+
+如需自动签名发布的 Release APK，请在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中配置以下 Repository Secrets（未配置时默认产出 `-unsigned.apk`）：
+
+- `NETPILOT_KEYSTORE_BASE64`：`base64 -w0 release.keystore` 的输出内容
+- `NETPILOT_STORE_PASSWORD`：Keystore 密码
+- `NETPILOT_KEY_ALIAS`：密钥别名
+- `NETPILOT_KEY_PASSWORD`：密钥密码
+
+触发发布示例：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
