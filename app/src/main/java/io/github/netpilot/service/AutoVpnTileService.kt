@@ -48,7 +48,9 @@ class AutoVpnTileService : TileService() {
             } else {
                 app.stopAutomationAndWait(fromExternal = true)
             }
-            updateTile()
+            withContext(Dispatchers.Main.immediate) {
+                updateTile()
+            }
         }
         updateTile()
     }

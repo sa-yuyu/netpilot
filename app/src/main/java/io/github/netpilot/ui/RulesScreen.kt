@@ -143,17 +143,21 @@ fun RulesScreen(
         }
     }
 
-    val activeEditorRule: Rule? = when {
-        showCreateDialog -> Rule(
-            id = UUID.randomUUID().toString(),
-            name = "",
-            enabled = true,
-            condition = WifiCondition.SsidIn(emptyList()),
-            target = VpnTarget.None,
-            debounceSeconds = 3,
-        )
-        else -> editingRule
+    val draftCreateRule = remember(showCreateDialog) {
+        if (showCreateDialog) {
+            Rule(
+                id = UUID.randomUUID().toString(),
+                name = "",
+                enabled = true,
+                condition = WifiCondition.SsidIn(emptyList()),
+                target = VpnTarget.None,
+                debounceSeconds = 3,
+            )
+        } else {
+            null
+        }
     }
+    val activeEditorRule: Rule? = if (showCreateDialog) draftCreateRule else editingRule
 
     if (activeEditorRule != null) {
         RuleEditorDialog(

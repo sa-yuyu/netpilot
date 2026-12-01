@@ -5,7 +5,6 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class DaemonStatusPayload(
     val automationEnabled: Boolean = false,
-    val runningSinceMs: Long? = null,
     val hasSnapshot: Boolean = false,
     val wifiEnabled: Boolean = false,
     val wifiConnected: Boolean = false,
@@ -94,7 +93,6 @@ data class DaemonStatusPayload(
         fun from(
             state: ReconcilerState,
             automationEnabled: Boolean,
-            runningSinceMs: Long?,
         ): DaemonStatusPayload {
             val snap = state.snapshot
             val decision = state.decision
@@ -146,7 +144,6 @@ data class DaemonStatusPayload(
             }
             return DaemonStatusPayload(
                 automationEnabled = automationEnabled,
-                runningSinceMs = runningSinceMs,
                 hasSnapshot = snap != null,
                 wifiEnabled = snap?.wifiEnabled ?: false,
                 wifiConnected = snap?.wifiConnected ?: false,

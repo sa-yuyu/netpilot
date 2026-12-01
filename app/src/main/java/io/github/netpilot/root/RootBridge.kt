@@ -16,6 +16,7 @@ import io.github.netpilot.data.ConfigRepository
 import io.github.netpilot.engine.AutomationConfig
 import io.github.netpilot.engine.DaemonStatusPayload
 import io.github.netpilot.engine.DecisionLogEntry
+import io.github.netpilot.engine.EngineState
 import io.github.netpilot.engine.ReconcilerState
 import io.github.netpilot.engine.VpnAdapterRegistry
 import kotlinx.coroutines.CompletableDeferred
@@ -47,7 +48,6 @@ class RootBridge(
     private val registry: VpnAdapterRegistry,
     private val configRepository: ConfigRepository,
     private val onDaemonActiveDetected: () -> Unit,
-    private val onAlert: (title: String, body: String) -> Unit,
 ) {
     companion object {
         private const val TAG = "RootBridge"
@@ -66,13 +66,11 @@ class RootBridge(
     private val _reconcilerState = MutableStateFlow(ReconcilerState())
     val reconcilerState: StateFlow<ReconcilerState> = _reconcilerState.asStateFlow()
 
-    private val _runningSinceMs = MutableStateFlow<Long?>(null)
-    val runningSinceMs: StateFlow<Long?> = _runningSinceMs.asStateFlow()
-
     private val _logs = MutableStateFlow<List<DecisionLogEntry>>(emptyList())
     val logs: StateFlow<List<DecisionLogEntry>> = _logs.asStateFlow()
 
     private val lock = Any()
+    private val syncCoordinator = DaemonSyncCoordinator()
     private var uiBoundWanted = false
     private var bindInFlight = false
     private var libsuBound = false
@@ -121,12 +119,6 @@ class RootBridge(
 
         override fun onLogsChanged(logsJson: String?) {
             applyLogsJson(logsJson)
-        }
-
-        override fun onAlert(title: String?, body: String?) {
-            if (!title.isNullOrBlank() && !body.isNullOrBlank()) {
-                this@RootBridge.onAlert(title, body)
-            }
         }
     }
 
@@ -196,19 +188,28 @@ class RootBridge(
 
         scope.launch(Dispatchers.IO) {
             runCatching {
-                iface.registerCallback(envCallback)
+                if (synchronized(lock) { uiBoundWanted }) {
+                    iface.registerCallback(envCallback)
+                    if (!synchronized(lock) { uiBoundWanted }) {
+                        runCatching { iface.unregisterCallback(envCallback) }
+                    }
+                }
                 val rawStatus = iface.statusJson
                 applyStatusJson(rawStatus)
-                applyLogsJson(iface.logsJson)
+                if (synchronized(lock) { uiBoundWanted }) {
+                    applyLogsJson(iface.logsJson)
+                }
                 val daemonRunning = parseAutomationEnabled(rawStatus)
                 val appConfig = configRepository.config.value
                 val cfgJson = json.encodeToString(appConfig)
-                if (!daemonRunning && appConfig.automationEnabled) {
-                    iface.startAutomation(cfgJson)
-                } else {
-                    iface.updateConfig(cfgJson)
+                when (syncCoordinator.decideOnConnect(daemonRunning, appConfig.automationEnabled)) {
+                    DaemonConnectAction.STOP_DAEMON -> iface.stopAutomation()
+                    DaemonConnectAction.START_DAEMON -> iface.startAutomation(cfgJson)
+                    DaemonConnectAction.UPDATE_CONFIG -> iface.updateConfig(cfgJson)
                 }
-                iface.requestRefresh()
+                if (synchronized(lock) { uiBoundWanted }) {
+                    iface.requestRefresh()
+                }
             }.onFailure {
                 Log.w(TAG, "Failed syncing with daemon on connect", it)
             }
@@ -406,57 +407,82 @@ class RootBridge(
         }
     }
 
-    suspend fun startAutomation(config: AutomationConfig): Result<Unit> = withContext(Dispatchers.IO) {
-        val svc = awaitService() ?: return@withContext Result.failure(IllegalStateException("Root 服务连接失败"))
-        val res = runCatching {
-            svc.startAutomation(json.encodeToString(config))
+    fun markStartRequested(): Long = syncCoordinator.markStartRequested()
+
+    fun markStopRequested(): Long = syncCoordinator.markStopRequested()
+
+    suspend fun startAutomation(config: AutomationConfig, requestEpoch: Long? = null): Result<Unit> {
+        val epoch = requestEpoch ?: syncCoordinator.markStartRequested()
+        if (!syncCoordinator.isCurrentEpoch(epoch)) return Result.success(Unit)
+        return withContext(Dispatchers.IO) {
+            val svc = awaitService() ?: return@withContext Result.failure(IllegalStateException("Root 服务连接失败"))
+            if (!syncCoordinator.isCurrentEpoch(epoch)) {
+                releaseHeadlessBinderIfUnwanted(svc)
+                return@withContext Result.success(Unit)
+            }
+            val res = runCatching {
+                svc.startAutomation(json.encodeToString(config))
+            }
+            releaseHeadlessBinderIfUnwanted(svc)
+            res
         }
-        releaseHeadlessBinderIfUnwanted(svc)
-        res
     }
 
-    suspend fun stopAutomation(stopDaemonImmediately: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        val svc = rootService ?: if (stopDaemonImmediately) awaitService(timeoutMs = 1_500L) else null
-        val res = if (svc != null) {
-            runCatching { svc.stopAutomation() }
-        } else {
-            Result.success(Unit)
-        }
-        if (stopDaemonImmediately) {
-            var oldRaw: IBinder? = null
-            var oldRecipient: IBinder.DeathRecipient? = null
-            val wasLibsu = synchronized(lock) {
-                val prev = libsuBound
-                if (!uiBoundWanted) {
-                    oldRaw = activeRawBinder
-                    oldRecipient = activeDeathRecipient
-                    activeRawBinder = null
-                    activeDeathRecipient = null
-                    libsuBound = false
-                    rootService = null
+    suspend fun stopAutomation(stopDaemonImmediately: Boolean, requestEpoch: Long? = null): Result<Unit> {
+        val epoch = requestEpoch ?: syncCoordinator.markStopRequested()
+        if (!syncCoordinator.isCurrentEpoch(epoch)) return Result.success(Unit)
+        return withContext(Dispatchers.IO) {
+            val svc = rootService ?: if (stopDaemonImmediately) awaitService(timeoutMs = 1_500L) else null
+            if (!syncCoordinator.isCurrentEpoch(epoch)) {
+                if (svc != null) {
+                    releaseHeadlessBinderIfUnwanted(svc)
                 }
-                prev
+                return@withContext Result.success(Unit)
             }
-            val raw = oldRaw
-            val recipient = oldRecipient
-            if (raw != null && recipient != null) {
-                runCatching { raw.unlinkToDeath(recipient, 0) }
+            val res = if (svc != null) {
+                runCatching { svc.stopAutomation() }
+            } else {
+                Result.success(Unit)
             }
-            withContext(Dispatchers.Main) {
-                if (!synchronized(lock) { uiBoundWanted }) {
-                    runCatching { svc?.unregisterCallback(envCallback) }
-                    runCatching { svc?.notifyUiClosed() }
-                    if (wasLibsu) {
-                        runCatching { RootService.unbind(serviceConnection) }
-                    }
-                    if (svc == null) {
-                        runCatching { RootService.stop(daemonIntent()) }
+            if (stopDaemonImmediately && syncCoordinator.isCurrentEpoch(epoch)) {
+                var oldRaw: IBinder? = null
+                var oldRecipient: IBinder.DeathRecipient? = null
+                val wasLibsu = synchronized(lock) {
+                    if (!syncCoordinator.isCurrentEpoch(epoch)) {
+                        false
+                    } else {
+                        val prev = libsuBound
+                        if (!uiBoundWanted) {
+                            oldRaw = activeRawBinder
+                            oldRecipient = activeDeathRecipient
+                            activeRawBinder = null
+                            activeDeathRecipient = null
+                            libsuBound = false
+                            rootService = null
+                        }
+                        prev
                     }
                 }
+                val raw = oldRaw
+                val recipient = oldRecipient
+                if (raw != null && recipient != null) {
+                    runCatching { raw.unlinkToDeath(recipient, 0) }
+                }
+                withContext(Dispatchers.Main) {
+                    if (!synchronized(lock) { uiBoundWanted } && syncCoordinator.isCurrentEpoch(epoch)) {
+                        runCatching { svc?.unregisterCallback(envCallback) }
+                        runCatching { svc?.notifyUiClosed() }
+                        if (wasLibsu) {
+                            runCatching { RootService.unbind(serviceConnection) }
+                        }
+                        if (svc == null) {
+                            runCatching { RootService.stop(daemonIntent()) }
+                        }
+                    }
+                }
             }
-            _runningSinceMs.value = null
+            res
         }
-        res
     }
 
     suspend fun syncConfig(config: AutomationConfig) = withContext(Dispatchers.IO) {
@@ -581,9 +607,17 @@ class RootBridge(
         if (statusJson.isNullOrBlank() || statusJson == "{}") return
         runCatching {
             val payload = json.decodeFromString<DaemonStatusPayload>(statusJson)
-            _reconcilerState.value = payload.toReconcilerState(registry)
-            _runningSinceMs.value = payload.runningSinceMs
-            if (payload.automationEnabled && !configRepository.config.value.automationEnabled) {
+            val parsedState = payload.toReconcilerState(registry)
+            _reconcilerState.value = if (syncCoordinator.isStopRequested() && payload.automationEnabled) {
+                parsedState.copy(engineState = EngineState.Paused)
+            } else {
+                parsedState
+            }
+            if (syncCoordinator.shouldAdoptDaemonActive(
+                    daemonRunning = payload.automationEnabled,
+                    localAutomationEnabled = configRepository.config.value.automationEnabled,
+                )
+            ) {
                 onDaemonActiveDetected()
             }
         }.onFailure {

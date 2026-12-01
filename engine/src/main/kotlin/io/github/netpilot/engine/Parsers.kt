@@ -10,11 +10,14 @@ object WifiStatusParser {
     private val CONNECTED_TO_REGEX = Regex("""Wifi is connected to "(.+)"""")
     private val WIFI_INFO_SSID_REGEX = Regex("""WifiInfo:\s*SSID:\s*"([^"]+)"""")
 
-    fun parse(output: String): ParsedWifiStatus {
+    fun parse(output: String): ParsedWifiStatus =
+        parseOrNull(output) ?: ParsedWifiStatus(enabled = false, connected = false, ssid = null)
+
+    fun parseOrNull(output: String): ParsedWifiStatus? {
         val enabled = when {
             output.contains("Wifi is disabled") -> false
             output.contains("Wifi is enabled") -> true
-            else -> false
+            else -> return null
         }
         if (!enabled) {
             return ParsedWifiStatus(enabled = false, connected = false, ssid = null)
@@ -78,17 +81,33 @@ object ConnectivityVpnParser {
     private val IFACE_REGEX = Regex("""InterfaceName:\s*([^\s,}]+)""")
     private val TUN_IFACE_REGEX = Regex("""^tun\d+$""")
 
-    fun parse(dumpsysOutput: String, netInterfaces: List<String>): ParsedVpnState {
+    fun parse(dumpsysOutput: String, netInterfaces: List<String>): ParsedVpnState =
+        parseOrNull(dumpsysOutput, netInterfaces) ?: ParsedVpnState(packageName = null, interfaceName = null)
+
+    fun parseOrNull(dumpsysOutput: String, netInterfaces: List<String>): ParsedVpnState? {
+        if (dumpsysOutput.isBlank()) return null
         val fallbackTun = netInterfaces.firstOrNull { TUN_IFACE_REGEX.matches(it) }
-        for (line in dumpsysOutput.lineSequence()) {
-            val match = VPN_CONNECTED_REGEX.find(line) ?: continue
-            val pkg = match.groupValues[1].trim().takeIf { it.isNotEmpty() }
-            val dumpsysIface = IFACE_REGEX.find(line)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
-            return ParsedVpnState(
-                packageName = pkg,
-                interfaceName = dumpsysIface ?: fallbackTun,
-            )
+        var detected: ParsedVpnState? = null
+        for (rawLine in dumpsysOutput.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("Can't find service:") ||
+                trimmed.startsWith("Error dumping service info:") ||
+                (trimmed.startsWith("*** SERVICE") && trimmed.contains("DUMP TIMEOUT"))
+            ) {
+                return null
+            }
+            if (detected == null) {
+                val match = VPN_CONNECTED_REGEX.find(rawLine)
+                if (match != null) {
+                    val pkg = match.groupValues[1].trim().takeIf { it.isNotEmpty() }
+                    val dumpsysIface = IFACE_REGEX.find(rawLine)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+                    detected = ParsedVpnState(
+                        packageName = pkg,
+                        interfaceName = dumpsysIface ?: fallbackTun,
+                    )
+                }
+            }
         }
-        return ParsedVpnState(packageName = null, interfaceName = null)
+        return detected ?: ParsedVpnState(packageName = null, interfaceName = null)
     }
 }

@@ -83,4 +83,30 @@ class ParsersTest {
         assertEquals("io.nekohasekai.sfa", noIfaceInDumpsys.packageName)
         assertEquals("tun1", noIfaceInDumpsys.interfaceName)
     }
+
+    @Test
+    fun `parseOrNull distinguishes probe failures from real disconnects`() {
+        assertNull(WifiStatusParser.parseOrNull(""))
+        assertNull(WifiStatusParser.parseOrNull("timeout after 5000ms: "))
+        assertNull(WifiStatusParser.parseOrNull("cmd: Failure calling service wifi: Broken pipe"))
+        assertEquals(
+            ParsedWifiStatus(enabled = false, connected = false, ssid = null),
+            WifiStatusParser.parseOrNull("Wifi is disabled"),
+        )
+
+        assertNull(ConnectivityVpnParser.parseOrNull("", emptyList()))
+        assertNull(ConnectivityVpnParser.parseOrNull("   \n ", listOf("tun0")))
+        assertNull(ConnectivityVpnParser.parseOrNull("Can't find service: connectivity", listOf("tun0")))
+        assertNull(ConnectivityVpnParser.parseOrNull("Error dumping service info: (Unknown error -1)", listOf("tun0")))
+        assertNull(
+            ConnectivityVpnParser.parseOrNull(
+                "NetworkAgentInfo{ni{VPN CONNECTED extra: VPN:io.nekohasekai.sfa}}\n*** SERVICE 'connectivity' DUMP TIMEOUT (5000ms) ***",
+                listOf("tun0"),
+            ),
+        )
+        assertEquals(
+            ParsedVpnState(packageName = null, interfaceName = null),
+            ConnectivityVpnParser.parseOrNull("Current Networks:\nNetworkAgentInfo{ni{WIFI CONNECTED}}", listOf("wlan0")),
+        )
+    }
 }

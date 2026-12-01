@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0, optional)'
+        description: 'Existing release tag to build and publish (e.g. v0.1.0, optional)'
         required: false
         type: string
         default: ''
@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -43,14 +45,15 @@ jobs:
           TAG_NAME=""
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
-          elif [ -n "$INPUT_TAG" ]; then
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
             TAG_NAME="$INPUT_TAG"
           fi
           APP_VERSION="${TAG_NAME#v}"
-          if [ -z "$APP_VERSION" ]; then
-            APP_VERSION="0.1.0"
+          if [ -n "$TAG_NAME" ]; then
+            LABEL_VER="$TAG_NAME"
+          else
+            LABEL_VER="dev-${GITHUB_SHA::7}"
           fi
-          LABEL_VER="${TAG_NAME:-v${APP_VERSION}}"
           {
             echo "TAG_NAME=${TAG_NAME}"
             echo "APP_VERSION=${APP_VERSION}"
@@ -76,7 +79,10 @@ jobs:
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
         run: |
           chmod +x gradlew
-          GRADLE_ARGS=(":engine:test" ":app:assembleRelease" ":app:lintVitalRelease" "-Pnetpilot.versionName=${APP_VERSION}")
+          GRADLE_ARGS=(":engine:test" ":app:assembleRelease" ":app:lintVitalRelease")
+          if [ -n "$APP_VERSION" ]; then
+            GRADLE_ARGS+=("-Pnetpilot.versionName=${APP_VERSION}")
+          fi
           if [ -n "$INPUT_VERSION_CODE" ]; then
             GRADLE_ARGS+=("-Pnetpilot.versionCode=${INPUT_VERSION_CODE}")
           fi
@@ -109,7 +115,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}

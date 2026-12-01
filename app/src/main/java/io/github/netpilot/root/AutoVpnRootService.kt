@@ -1,18 +1,26 @@
 package io.github.netpilot.root
 
+import android.content.AttributionSource
 import android.content.Intent
+import android.os.Binder
 import android.os.Bundle
 import android.os.FileObserver
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.RemoteCallbackList
 import android.util.Log
 import com.topjohnwu.superuser.ipc.RootService
+import io.github.netpilot.service.NotificationProvider
 import io.github.netpilot.adapter.SfaAdapter
 import io.github.netpilot.engine.AutomationConfig
 import io.github.netpilot.engine.ConnectivityVpnParser
 import io.github.netpilot.engine.DaemonStatusPayload
 import io.github.netpilot.engine.DecisionLogEntry
+import io.github.netpilot.engine.EngineState
 import io.github.netpilot.engine.EnvSnapshot
+import io.github.netpilot.engine.NotificationEvent
+import io.github.netpilot.engine.NotifyLevel
 import io.github.netpilot.engine.Reconciler
 import io.github.netpilot.engine.ReconcilerState
 import io.github.netpilot.engine.SavedWifiParser
@@ -32,6 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class AutoVpnRootService : RootService() {
     companion object {
@@ -43,8 +52,9 @@ class AutoVpnRootService : RootService() {
         private const val DAEMON_LOGS_FILE = "daemon_logs.json"
         private const val KNOCK_FILE_NAME = "ui_knock"
         private const val MAX_LOGS = 200
+        private const val MAX_PROBE_RETRIES = 3
+        private const val PROBE_RETRY_DELAY_MS = 1_500L
         private val TUN_OR_WLAN_REGEX = Regex("""\b(tun\d+|wlan\d+)\b""")
-        private val WLAN_REGEX = Regex("""\bwlan\d+\b""")
     }
 
     private val json = Json {
@@ -58,16 +68,16 @@ class AutoVpnRootService : RootService() {
     private val broadcastLock = Any()
     private val stateLock = Any()
     private val refreshScheduler = Executors.newSingleThreadScheduledExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private val stopping = AtomicBoolean(false)
+    private val consecutiveProbeFailures = AtomicInteger(0)
 
     private lateinit var registry: VpnAdapterRegistry
     private lateinit var reconciler: Reconciler
 
     @Volatile
     private var currentConfig = AutomationConfig()
-
-    @Volatile
-    private var runningSinceMs: Long? = null
 
     @Volatile
     private var cachedStatusJson: String = "{}"
@@ -125,37 +135,41 @@ class AutoVpnRootService : RootService() {
                 "updateConfig applied: rules=${merged.rules.size}, debounces=${merged.rules.map { it.debounceSeconds }}, defaultDebounce=${merged.defaultDebounceSeconds}",
             )
             daemonScope.launch {
-                reconciler.onConfigChanged(merged)
+                val latest = synchronized(stateLock) { currentConfig }
+                reconciler.onConfigChanged(latest)
             }
         }
 
         override fun startAutomation(configJson: String?) {
+            stopping.set(false)
             val parsed = parseConfig(configJson)
-            val next: AutomationConfig
             synchronized(stateLock) {
-                next = (parsed ?: currentConfig).copy(automationEnabled = true)
+                val next = (parsed ?: currentConfig).copy(automationEnabled = true)
                 currentConfig = next
-                if (runningSinceMs == null) {
-                    runningSinceMs = System.currentTimeMillis()
-                }
                 saveTextFile(DAEMON_CONFIG_FILE, json.encodeToString(next))
             }
             daemonScope.launch {
-                reconciler.onConfigChanged(next)
+                val latest = synchronized(stateLock) { currentConfig }
+                reconciler.onConfigChanged(latest)
                 scheduleRefresh(delayMs = 0L)
             }
         }
 
         override fun stopAutomation() {
-            val next: AutomationConfig
             synchronized(stateLock) {
-                next = currentConfig.copy(automationEnabled = false)
+                val next = currentConfig.copy(automationEnabled = false)
                 currentConfig = next
-                runningSinceMs = null
                 saveTextFile(DAEMON_CONFIG_FILE, json.encodeToString(next))
+                cachedStatusJson = json.encodeToString(
+                    DaemonStatusPayload.from(
+                        state = reconciler.state.value.copy(engineState = EngineState.Paused),
+                        automationEnabled = false,
+                    ),
+                )
             }
             daemonScope.launch {
-                reconciler.onConfigChanged(next)
+                val latest = synchronized(stateLock) { currentConfig }
+                reconciler.onConfigChanged(latest)
                 updateAndBroadcastStatus(reconciler.state.value)
             }
         }
@@ -174,7 +188,7 @@ class AutoVpnRootService : RootService() {
 
         override fun notifyUiClosed() {
             if (!currentConfig.automationEnabled) {
-                stopSelf()
+                requestStopSelfSafely()
             }
         }
 
@@ -190,6 +204,7 @@ class AutoVpnRootService : RootService() {
 
     override fun onCreate() {
         super.onCreate()
+        stopping.set(false)
         running.set(true)
 
         val sfaAdapter = object : VpnAdapter {
@@ -214,7 +229,8 @@ class AutoVpnRootService : RootService() {
             scope = daemonScope,
             registry = registry,
             unknownVpnStopper = unknownStopper,
-            onAlert = { title, body -> handleAlert(title, body) },
+            onRequestRefresh = { scheduleRefresh(delayMs = 0L) },
+            onNotify = { event -> handleNotification(event) },
             onLog = { entry -> appendLog(entry) },
         )
 
@@ -226,7 +242,6 @@ class AutoVpnRootService : RootService() {
 
         val initialCfg = currentConfig
         if (initialCfg.automationEnabled) {
-            runningSinceMs = System.currentTimeMillis()
             daemonScope.launch {
                 reconciler.onConfigChanged(initialCfg)
             }
@@ -245,9 +260,21 @@ class AutoVpnRootService : RootService() {
 
     override fun onUnbind(intent: Intent): Boolean {
         if (!currentConfig.automationEnabled) {
-            stopSelf()
+            requestStopSelfSafely()
         }
         return true
+    }
+
+    private fun requestStopSelfSafely() {
+        if (stopping.compareAndSet(false, true)) {
+            mainHandler.post {
+                if (!currentConfig.automationEnabled) {
+                    stopSelf()
+                } else {
+                    stopping.set(false)
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -314,7 +341,6 @@ class AutoVpnRootService : RootService() {
         val payload = DaemonStatusPayload.from(
             state = state,
             automationEnabled = currentConfig.automationEnabled,
-            runningSinceMs = runningSinceMs,
         )
         val encoded = json.encodeToString(payload)
         cachedStatusJson = encoded
@@ -359,35 +385,76 @@ class AutoVpnRootService : RootService() {
         }
     }
 
-    private fun handleAlert(title: String, body: String) {
+    private fun handleNotification(event: NotificationEvent) {
         if (!currentConfig.notificationsEnabled) return
-        var deliveredToUi = false
-        synchronized(broadcastLock) {
-            val count = callbacks.beginBroadcast()
-            try {
-                for (i in 0 until count) {
-                    try {
-                        callbacks.getBroadcastItem(i).onAlert(title, body)
-                        deliveredToUi = true
-                    } catch (_: Throwable) {
-                    }
-                }
-            } finally {
-                callbacks.finishBroadcast()
-            }
+        val isError = event.level == NotifyLevel.ERROR
+        daemonScope.launch(Dispatchers.IO) {
+            deliverViaContentProvider(event.title, event.body, isError)
         }
-        if (!deliveredToUi) {
-            runCmd(
-                "/system/bin/cmd",
-                "notification",
-                "post",
-                "-S",
-                "bigtext",
-                "-t",
-                title,
-                "netpilot_alert",
-                body,
+    }
+
+    private fun deliverViaContentProvider(title: String, body: String, isError: Boolean) {
+        runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val rawAm = getService.invoke(null, "activity") as? IBinder
+                ?: error("activity service unavailable")
+            val amStub = Class.forName("android.app.IActivityManager\$Stub")
+            val am = amStub.getMethod("asInterface", IBinder::class.java).invoke(null, rawAm)
+                ?: error("IActivityManager.asInterface returned null")
+
+            val token = Binder()
+            val getProvider = am.javaClass.getMethod(
+                "getContentProviderExternal",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                IBinder::class.java,
+                String::class.java,
             )
+            val holder = getProvider.invoke(am, NotificationProvider.AUTHORITY, 0, token, TAG)
+                ?: error("getContentProviderExternal returned null")
+
+            try {
+                val provider = holder.javaClass.getField("provider").get(holder)
+                    ?: error("ContentProviderHolder.provider is null")
+                val attr = AttributionSource.Builder(0)
+                    .setPackageName("root")
+                    .build()
+                val extras = Bundle().apply {
+                    putString(NotificationProvider.EXTRA_TITLE, title)
+                    putString(NotificationProvider.EXTRA_BODY, body)
+                    putBoolean(NotificationProvider.EXTRA_IS_ERROR, isError)
+                }
+                val callMethod = provider.javaClass.getMethod(
+                    "call",
+                    AttributionSource::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    Bundle::class.java,
+                )
+                callMethod.invoke(
+                    provider,
+                    attr,
+                    NotificationProvider.AUTHORITY,
+                    NotificationProvider.METHOD_POST,
+                    null,
+                    extras,
+                )
+            } finally {
+                runCatching {
+                    am.javaClass.getMethod(
+                        "removeContentProviderExternalAsUser",
+                        String::class.java,
+                        IBinder::class.java,
+                        Int::class.javaPrimitiveType,
+                    ).invoke(am, NotificationProvider.AUTHORITY, token, 0)
+                }
+            }
+            Log.d(TAG, "Delivered notification via ContentProvider: isError=$isError title=$title")
+        }.onFailure { t ->
+            val cause = t.cause ?: t
+            Log.w(TAG, "deliverViaContentProvider failed: ${cause.javaClass.simpleName}: ${cause.message}")
         }
     }
 
@@ -447,9 +514,7 @@ class AutoVpnRootService : RootService() {
                                 val line = reader.readLine() ?: break
                                 if (TUN_OR_WLAN_REGEX.containsMatchIn(line)) {
                                     scheduleRefresh(delayMs = 150L)
-                                    if (WLAN_REGEX.containsMatchIn(line)) {
-                                        scheduleFollowUpRefresh(delayMs = 1_200L)
-                                    }
+                                    scheduleFollowUpRefresh(delayMs = 1_200L)
                                 }
                             }
                         }
@@ -510,17 +575,26 @@ class AutoVpnRootService : RootService() {
             pendingRunAtMs = Long.MAX_VALUE
         }
         try {
-            val wifiOut = runCmd("/system/bin/cmd", "wifi", "status").output
-            val wifi = WifiStatusParser.parse(wifiOut)
+            val wifiRes = runCmd("/system/bin/cmd", "wifi", "status")
+            val wifi = if (wifiRes.exitCode == 0) WifiStatusParser.parseOrNull(wifiRes.output) else null
+            if (wifi == null) {
+                handleProbeFailure("wifi", wifiRes)
+                return
+            }
 
-            val connOut = runCmd(
-                "/system/bin/sh",
-                "-c",
-                "dumpsys connectivity | grep -E 'ni\\{VPN CONNECTED'",
-            ).output
+            val connRes = runCmd("/system/bin/dumpsys", "connectivity")
             val netIfaces = File("/sys/class/net").list()?.toList().orEmpty()
-            val vpn = ConnectivityVpnParser.parse(connOut, netIfaces)
+            val vpn = if (connRes.exitCode == 0) {
+                ConnectivityVpnParser.parseOrNull(connRes.output, netIfaces)
+            } else {
+                null
+            }
+            if (vpn == null) {
+                handleProbeFailure("connectivity", connRes)
+                return
+            }
 
+            consecutiveProbeFailures.set(0)
             val snapshot = EnvSnapshot(
                 wifiEnabled = wifi.enabled,
                 wifiConnected = wifi.connected,
@@ -533,6 +607,15 @@ class AutoVpnRootService : RootService() {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to refresh snapshot", t)
+        }
+    }
+
+    private fun handleProbeFailure(probeName: String, res: CmdResult) {
+        val snippet = res.output.lineSequence().firstOrNull().orEmpty().take(160)
+        val attempts = consecutiveProbeFailures.incrementAndGet()
+        Log.w(TAG, "Probe '$probeName' failed (exit=${res.exitCode}, attempt=$attempts): $snippet")
+        if (attempts <= MAX_PROBE_RETRIES) {
+            scheduleRefresh(delayMs = PROBE_RETRY_DELAY_MS)
         }
     }
 
@@ -594,10 +677,15 @@ class AutoVpnRootService : RootService() {
             if (!finished) {
                 proc.destroyForcibly()
                 readerThread.join(500)
-                CmdResult(-1, "timeout after ${timeoutMs}ms: $outBuilder")
+                val out = if (readerThread.isAlive) "" else ": $outBuilder"
+                CmdResult(-1, "timeout after ${timeoutMs}ms$out")
             } else {
-                readerThread.join(500)
-                CmdResult(proc.exitValue(), outBuilder.toString())
+                readerThread.join(2_000)
+                if (readerThread.isAlive) {
+                    CmdResult(-1, "reader thread did not finish")
+                } else {
+                    CmdResult(proc.exitValue(), outBuilder.toString())
+                }
             }
         } catch (t: Throwable) {
             CmdResult(-1, t.message ?: t.javaClass.simpleName)

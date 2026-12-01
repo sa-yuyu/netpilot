@@ -131,6 +131,17 @@ data class DecisionLogEntry(
     val durationMs: Long? = null,
 )
 
+enum class NotifyLevel {
+    INFO,
+    ERROR,
+}
+
+data class NotificationEvent(
+    val level: NotifyLevel,
+    val title: String,
+    val body: String,
+)
+
 data class ReconcilerState(
     val snapshot: EnvSnapshot? = null,
     val decision: RuleDecision? = null,

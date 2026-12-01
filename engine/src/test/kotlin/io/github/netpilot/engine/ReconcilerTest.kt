@@ -286,7 +286,7 @@ class ReconcilerTest {
     fun `failure retries only target VPN with 10s 30s 120s backoff then stops in Error and fires alert`() = runTest {
         val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
         val other = FakeAdapter("other", "com.other.vpn")
-        var alertCount = 0
+        val notifications = mutableListOf<NotificationEvent>()
         val reconciler = Reconciler(
             scope = backgroundScope,
             registry = VpnAdapterRegistry(listOf(sfa, other)),
@@ -294,7 +294,7 @@ class ReconcilerTest {
             clock = { testScheduler.currentTime },
             convergenceTimeoutMs = 1_000L,
             retryDelaysMs = listOf(10_000L, 30_000L, 120_000L),
-            onAlert = { _, _ -> alertCount++ },
+            onNotify = { notifications.add(it) },
         )
         reconciler.onConfigChanged(
             AutomationConfig(
@@ -308,25 +308,29 @@ class ReconcilerTest {
 
         advanceTimeBy(1_000); runCurrent()
         assertEquals(1, (reconciler.state.value.engineState as EngineState.Backoff).attempt)
+        assertEquals(0, notifications.size)
 
         advanceTimeBy(10_000); runCurrent()
         assertEquals(2, sfa.startCalls)
 
         advanceTimeBy(1_000); runCurrent()
         assertEquals(2, (reconciler.state.value.engineState as EngineState.Backoff).attempt)
+        assertEquals(0, notifications.size)
 
         advanceTimeBy(30_000); runCurrent()
         assertEquals(3, sfa.startCalls)
 
         advanceTimeBy(1_000); runCurrent()
         assertEquals(3, (reconciler.state.value.engineState as EngineState.Backoff).attempt)
+        assertEquals(0, notifications.size)
 
         advanceTimeBy(120_000); runCurrent()
         assertEquals(4, sfa.startCalls)
 
         advanceTimeBy(1_000); runCurrent()
         assertTrue(reconciler.state.value.engineState is EngineState.Error)
-        assertEquals(1, alertCount)
+        assertEquals(1, notifications.size)
+        assertEquals(NotifyLevel.ERROR, notifications.single().level)
         assertEquals(0, other.startCalls)
 
         reconciler.retryNow()
@@ -470,5 +474,297 @@ class ReconcilerTest {
         )
         runCurrent()
         assertEquals(1, sfa.startCalls)
+    }
+
+    @Test
+    fun `emits INFO notification on switch success and strictly once on manual override`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val notifications = mutableListOf<NotificationEvent>()
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            postCommandGraceMs = 1_000L,
+            onNotify = { notifications.add(it) },
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(
+                    Rule("home", "Home", true, WifiCondition.SsidIn(listOf("Home")), VpnTarget.None, debounceSeconds = 0),
+                ),
+                defaultTarget = VpnTarget.Vpn("sfa"),
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+
+        // 1. Switch success on cellular -> start sfa
+        reconciler.onSnapshot(snap(0L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.None))
+        runCurrent()
+        reconciler.onSnapshot(snap(100L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        assertEquals(1, notifications.size)
+        assertEquals(NotifyLevel.INFO, notifications[0].level)
+        assertEquals("NetPilot 已切换", notifications[0].title)
+
+        // 2. Connect to Home Wi-Fi -> stop sfa succeeds -> second INFO notification
+        advanceTimeBy(2_000)
+        reconciler.onSnapshot(snap(2_000L, ssid = "Home", vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        reconciler.onSnapshot(snap(2_100L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+        assertEquals(2, notifications.size)
+        assertEquals(NotifyLevel.INFO, notifications[1].level)
+        assertEquals("NetPilot 已切换", notifications[1].title)
+
+        // 3. Outside grace period, user manually enables VPN on Home -> Overridden + 1 INFO notification
+        advanceTimeBy(3_000)
+        reconciler.onSnapshot(snap(5_000L, ssid = "Home", vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+        assertEquals(3, notifications.size)
+        assertEquals(NotifyLevel.INFO, notifications[2].level)
+        assertEquals("NetPilot 已暂停自动控制", notifications[2].title)
+
+        // 4. Repeated manual OFF and manual ON while still overridden on same rule -> NO duplicate notification
+        advanceTimeBy(2_000)
+        reconciler.onSnapshot(snap(7_000L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+        advanceTimeBy(2_000)
+        reconciler.onSnapshot(snap(9_000L, ssid = "Home", vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+        assertEquals(3, notifications.size)
+    }
+
+    @Test
+    fun `awaitCondition polls refresh at configured interval and stops once converged`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val notifications = mutableListOf<NotificationEvent>()
+        var refreshRequests = 0
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            convergenceTimeoutMs = 3_000L,
+            convergencePollIntervalMs = 500L,
+            onRequestRefresh = { refreshRequests++ },
+            onNotify = { notifications.add(it) },
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = emptyList(),
+                defaultTarget = VpnTarget.Vpn("sfa"),
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        reconciler.onSnapshot(snap(0L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.None))
+        runCurrent()
+        assertEquals(1, sfa.startCalls)
+        assertTrue(reconciler.state.value.engineState is EngineState.Applying)
+        assertEquals(0, refreshRequests)
+
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(1, refreshRequests)
+
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(2, refreshRequests)
+
+        reconciler.onSnapshot(
+            snap(
+                testScheduler.currentTime,
+                wifiEnabled = false,
+                wifiConnected = false,
+                ssid = null,
+                vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0"),
+            ),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+        assertEquals(1, notifications.size)
+        assertEquals("NetPilot 已切换", notifications.single().title)
+
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(2, refreshRequests)
+    }
+
+    @Test
+    fun `changing rule target during Backoff clears Backoff and cancels retry`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            convergenceTimeoutMs = 1_000L,
+            retryDelaysMs = listOf(10_000L),
+        )
+        val initialRule = Rule("home", "Home", true, WifiCondition.SsidIn(listOf("Home")), VpnTarget.Vpn("sfa"), debounceSeconds = 0)
+        reconciler.onConfigChanged(AutomationConfig(rules = listOf(initialRule), automationEnabled = true))
+        reconciler.onSnapshot(snap(0L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+        assertEquals(1, sfa.startCalls)
+
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Backoff)
+
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(initialRule.copy(target = VpnTarget.None)),
+                automationEnabled = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertEquals(1, sfa.startCalls)
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+    }
+
+    @Test
+    fun `deleting or editing overridden rule clears Overridden immediately while unrelated edit keeps it`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            postCommandGraceMs = 1_000L,
+        )
+        val homeRule = Rule("home", "Home", true, WifiCondition.SsidIn(listOf("Home")), VpnTarget.None, debounceSeconds = 0)
+        val workRule = Rule("work", "Work", true, WifiCondition.SsidIn(listOf("Work")), VpnTarget.Vpn("sfa"), debounceSeconds = 0)
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(homeRule),
+                defaultTarget = VpnTarget.None,
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        reconciler.onSnapshot(snap(0L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+
+        advanceTimeBy(3_000)
+        reconciler.onSnapshot(snap(3_000L, ssid = "Home", vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+
+        // Editing an unrelated rule must preserve Overridden
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(homeRule, workRule),
+                defaultTarget = VpnTarget.None,
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+
+        // Deleting the overridden rule must clear Overridden without waiting for another network event
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(workRule),
+                defaultTarget = VpnTarget.None,
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState !is EngineState.Overridden)
+        assertEquals(1, sfa.stopCalls)
+
+        // Re-establish Overridden, then change the overridden rule's target directly
+        reconciler.onSnapshot(snap(4_000L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(homeRule, workRule),
+                defaultTarget = VpnTarget.None,
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        runCurrent()
+        advanceTimeBy(2_000)
+        reconciler.onSnapshot(snap(6_000L, ssid = "Home", vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")))
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(homeRule.copy(target = VpnTarget.Vpn("sfa")), workRule),
+                defaultTarget = VpnTarget.None,
+                defaultDebounceSeconds = 0,
+                automationEnabled = true,
+            ),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+    }
+
+    @Test
+    fun `late VPN convergence matching target clears Backoff and Error without Wi-Fi changes`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            convergenceTimeoutMs = 1_000L,
+            retryDelaysMs = listOf(10_000L),
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(Rule("mobile", "Mobile", true, WifiCondition.NoWifi, VpnTarget.Vpn("sfa"), debounceSeconds = 0)),
+                automationEnabled = true,
+            ),
+        )
+
+        // 1. Timeout once -> Backoff, then late VPN connection clears Backoff and cancels retry
+        reconciler.onSnapshot(snap(0L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.None))
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState is EngineState.Backoff)
+
+        reconciler.onSnapshot(
+            snap(1_500L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertEquals(1, sfa.startCalls)
+
+        // 2. Exhaust retries -> Error, then late VPN connection clears Error
+        advanceTimeBy(2_000)
+        reconciler.setPaused(true)
+        reconciler.onSnapshot(snap(19_000L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.None))
+        runCurrent()
+        reconciler.setPaused(false)
+        runCurrent()
+        assertEquals(2, sfa.startCalls)
+
+        advanceTimeBy(1_000); runCurrent() // -> Backoff(attempt=1)
+        advanceTimeBy(10_000); runCurrent() // -> retry startCalls=3
+        advanceTimeBy(1_000); runCurrent() // -> Error
+        assertEquals(3, sfa.startCalls)
+        assertTrue(reconciler.state.value.engineState is EngineState.Error)
+
+        reconciler.onSnapshot(
+            snap(32_000L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
     }
 }

@@ -20,9 +20,11 @@ class Reconciler(
     private val unknownVpnStopper: UnknownVpnStopper,
     private val clock: () -> Long = System::currentTimeMillis,
     private val convergenceTimeoutMs: Long = 10_000L,
+    private val convergencePollIntervalMs: Long = 600L,
     private val postCommandGraceMs: Long = 1_500L,
     private val retryDelaysMs: List<Long> = listOf(10_000L, 30_000L, 120_000L),
-    private val onAlert: (title: String, body: String) -> Unit = { _, _ -> },
+    private val onRequestRefresh: () -> Unit = {},
+    private val onNotify: (NotificationEvent) -> Unit = {},
     private val onLog: (DecisionLogEntry) -> Unit = {},
 ) {
     private val stateLock = Mutex()
@@ -52,6 +54,9 @@ class Reconciler(
         stateLock.withLock {
             val prevConfig = currentConfig
             currentConfig = config
+            if (!prevConfig.automationEnabled && config.automationEnabled) {
+                backoffAttempt = 0
+            }
             val snap = currentSnapshot
             if (snap != null) {
                 val prevDecision = lastDecision
@@ -63,7 +68,23 @@ class Reconciler(
                 ) {
                     backoffAttempt = 0
                     cancelBackoffLocked()
-                    if (_state.value.engineState is EngineState.Error) {
+                    if (config.automationEnabled && !manuallyPaused) {
+                        val curEngine = _state.value.engineState
+                        if (curEngine is EngineState.Error || curEngine is EngineState.Backoff) {
+                            _state.value = _state.value.copy(engineState = EngineState.Idle)
+                        }
+                    }
+                }
+                if (config.automationEnabled && !manuallyPaused) {
+                    val curEngine = _state.value.engineState
+                    if (curEngine is EngineState.Overridden &&
+                        (
+                            newDecision.matchedRuleId != curEngine.overriddenRuleId ||
+                                prevDecision?.target != newDecision.target ||
+                                newDecision.target is VpnTarget.Keep ||
+                                matchesTarget(snap.activeVpn, newDecision.target)
+                            )
+                    ) {
                         _state.value = _state.value.copy(engineState = EngineState.Idle)
                     }
                 }
@@ -81,6 +102,7 @@ class Reconciler(
 
     suspend fun onSnapshot(snapshot: EnvSnapshot) {
         var overrideLog: DecisionLogEntry? = null
+        var overrideNotify: NotificationEvent? = null
         stateLock.withLock {
             val prev = currentSnapshot
             val prevDecision = lastDecision
@@ -123,6 +145,11 @@ class Reconciler(
                         action = "检测到手动操作",
                         outcome = "已暂停自动控制（直到规则变化）",
                     )
+                    overrideNotify = NotificationEvent(
+                        level = NotifyLevel.INFO,
+                        title = "NetPilot 已暂停自动控制",
+                        body = "检测到手动操作（当前：${formatVpn(snapshot.activeVpn)}），「${newDecision.matchedRuleName}」已暂时让路，规则变化后自动恢复",
+                    )
                     return@withLock
                 }
             }
@@ -145,7 +172,9 @@ class Reconciler(
                     wifiChanged(prev, snapshot) ||
                     newDecision.matchedRuleId != prevDecision?.matchedRuleId ||
                     newDecision.target != prevDecision?.target
-                if (envOrDecisionChanged) {
+                val targetSatisfied = newDecision.target is VpnTarget.Keep ||
+                    matchesTarget(snapshot.activeVpn, newDecision.target)
+                if (envOrDecisionChanged || targetSatisfied) {
                     cancelBackoffLocked()
                     backoffAttempt = 0
                     _state.value = _state.value.copy(engineState = EngineState.Idle)
@@ -162,6 +191,7 @@ class Reconciler(
             reconcileLocked(skipDebounce = false)
         }
         overrideLog?.let(onLog)
+        overrideNotify?.let(onNotify)
     }
 
     suspend fun setPaused(paused: Boolean) {
@@ -171,7 +201,8 @@ class Reconciler(
                 cancelBackoffLocked()
                 backoffAttempt = 0
                 if (_state.value.engineState is EngineState.Paused ||
-                    _state.value.engineState is EngineState.Error
+                    _state.value.engineState is EngineState.Error ||
+                    _state.value.engineState is EngineState.Backoff
                 ) {
                     _state.value = _state.value.copy(engineState = EngineState.Idle)
                 }
@@ -458,7 +489,7 @@ class Reconciler(
         }
 
         val durationMs = (clock() - startedAt).coerceAtLeast(0L)
-        var alertToSend: Pair<String, String>? = null
+        var notifyToSend: NotificationEvent? = null
         var logEntry: DecisionLogEntry? = null
 
         stateLock.withLock {
@@ -478,6 +509,11 @@ class Reconciler(
                     action = actionLabel,
                     outcome = "成功",
                     durationMs = durationMs,
+                )
+                notifyToSend = NotificationEvent(
+                    level = NotifyLevel.INFO,
+                    title = "NetPilot 已切换",
+                    body = "命中「${decision.matchedRuleName}」（$wifiSummary），已执行：$actionLabel",
                 )
                 if (pendingReevaluate) {
                     pendingReevaluate = false
@@ -535,14 +571,18 @@ class Reconciler(
                             decision = latestDecision ?: decision,
                             engineState = EngineState.Error(decision.target, err),
                         )
-                        alertToSend = "NetPilot 切换失败" to "${formatTargetAction(decision.target)} 失败（已重试 ${retryDelaysMs.size} 次）：$err"
+                        notifyToSend = NotificationEvent(
+                            level = NotifyLevel.ERROR,
+                            title = "NetPilot 切换失败",
+                            body = "${formatTargetAction(decision.target)} 失败（已重试 ${retryDelaysMs.size} 次）：$err",
+                        )
                     }
                 }
             }
         }
 
         logEntry?.let(onLog)
-        alertToSend?.let { (title, body) -> onAlert(title, body) }
+        notifyToSend?.let(onNotify)
     }
 
     private suspend fun updateApplyStep(target: VpnTarget, step: String) {
@@ -555,9 +595,23 @@ class Reconciler(
 
     private suspend fun awaitCondition(predicate: (EnvSnapshot) -> Boolean): EnvSnapshot? {
         return withTimeoutOrNull(convergenceTimeoutMs) {
-            snapshotsFlow
-                .filterNotNull()
-                .first { predicate(it) }
+            val pollJob = if (convergencePollIntervalMs > 0L) {
+                launch {
+                    while (true) {
+                        delay(convergencePollIntervalMs)
+                        onRequestRefresh()
+                    }
+                }
+            } else {
+                null
+            }
+            try {
+                snapshotsFlow
+                    .filterNotNull()
+                    .first { predicate(it) }
+            } finally {
+                pollJob?.cancel()
+            }
         }
     }
 

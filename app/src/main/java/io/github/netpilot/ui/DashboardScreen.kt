@@ -159,7 +159,6 @@ fun DashboardScreen(
             )
 
             val activeVpn = snapshot?.activeVpn
-            val vpnConnected = activeVpn is ActiveVpn.Known || activeVpn is ActiveVpn.Unknown
             val vpnPrimary = when (activeVpn) {
                 null -> "待读取"
                 ActiveVpn.None -> "未连接"

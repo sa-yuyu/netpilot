@@ -64,7 +64,7 @@ class DaemonStatusPayloadTest {
         )
 
         for (original in states) {
-            val payload = DaemonStatusPayload.from(original, automationEnabled = true, runningSinceMs = 1234L)
+            val payload = DaemonStatusPayload.from(original, automationEnabled = true)
             val encoded = json.encodeToString(payload)
             val decoded = json.decodeFromString<DaemonStatusPayload>(encoded)
             val restored = decoded.toReconcilerState(registry)

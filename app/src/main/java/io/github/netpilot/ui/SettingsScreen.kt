@@ -125,7 +125,7 @@ fun SettingsScreen(
                     SwitchSettingRow(
                         icon = Icons.Rounded.Notifications,
                         title = "启用通知",
-                        subtitle = "切换失败重试耗尽时发送告警通知",
+                        subtitle = "自动切换成功/失败或手动操作暂停时发送通知",
                         checked = config.notificationsEnabled,
                         onCheckedChange = { enabled ->
                             if (!enabled) {

@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.netpilot.AutoVpnApp
 import io.github.netpilot.root.RootAvailability
+import io.github.netpilot.service.BootReceiver
 
 class MainActivity : ComponentActivity() {
     private lateinit var app: AutoVpnApp
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         app = application as AutoVpnApp
+        BootReceiver.recordCurrentBootCount(this)
 
         setContent {
             AutoVpnTheme {
