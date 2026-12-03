@@ -122,7 +122,7 @@ class Reconciler(
                 if (outsideGrace &&
                     sameRuleAsPrev &&
                     (currentEngine is EngineState.Idle || currentEngine is EngineState.Debouncing) &&
-                    snapshot.activeVpn !is ActiveVpn.Unknown &&
+                    _state.value.yieldingToUnknownVpn == null &&
                     newDecision.target !is VpnTarget.Keep &&
                     !matchesTarget(snapshot.activeVpn, newDecision.target)
                 ) {

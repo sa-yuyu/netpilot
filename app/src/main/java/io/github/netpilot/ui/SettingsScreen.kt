@@ -114,7 +114,7 @@ fun SettingsScreen(
                     SwitchSettingRow(
                         icon = Icons.Rounded.SwapHoriz,
                         title = "强制接管未知 VPN",
-                        subtitle = "关闭时检测到其他 VPN 自动让路；开启后命中规则将强行断开它",
+                        subtitle = "关闭时检测到其他 VPN 持续让路；开启后在规则变化或恢复控制时强行断开它",
                         checked = config.takeoverUnknownVpn,
                         onCheckedChange = { app.configRepository.setTakeoverUnknownVpn(it) },
                     )

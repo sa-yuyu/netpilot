@@ -16,8 +16,8 @@ android {
         applicationId = "io.github.netpilot"
         minSdk = 31
         targetSdk = 35
-        versionCode = (project.findProperty("netpilot.versionCode") as? String)?.toIntOrNull() ?: 2
-        versionName = (project.findProperty("netpilot.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.1"
+        versionCode = (project.findProperty("netpilot.versionCode") as? String)?.toIntOrNull() ?: 3
+        versionName = (project.findProperty("netpilot.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.2"
     }
 
     buildTypes {

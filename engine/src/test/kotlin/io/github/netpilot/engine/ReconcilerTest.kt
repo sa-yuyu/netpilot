@@ -767,4 +767,128 @@ class ReconcilerTest {
         runCurrent()
         assertEquals(EngineState.Idle, reconciler.state.value.engineState)
     }
+
+    @Test
+    fun `opening unknown VPN on unchanged rule pauses in Overridden even with takeover enabled and resumes when rule changes`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val stopper = FakeUnknownStopper()
+        val notifications = mutableListOf<NotificationEvent>()
+        val logs = mutableListOf<DecisionLogEntry>()
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = stopper,
+            clock = { testScheduler.currentTime },
+            postCommandGraceMs = 1_500L,
+            onNotify = { notifications.add(it) },
+            onLog = { logs.add(it) },
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(
+                    Rule("home", "Home", true, WifiCondition.SsidIn(listOf("Home")), VpnTarget.None, debounceSeconds = 0),
+                    Rule("mobile", "Mobile", true, WifiCondition.NoWifi, VpnTarget.Vpn("sfa"), debounceSeconds = 0),
+                ),
+                takeoverUnknownVpn = true,
+                automationEnabled = true,
+            ),
+        )
+
+        reconciler.onSnapshot(snap(0L, ssid = "Home", vpn = ActiveVpn.None))
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+
+        // Manually opening another VPN while staying on Home Wi-Fi must pause instead of killing it
+        advanceTimeBy(5_000)
+        val otherVpn = ActiveVpn.Unknown("com.wireguard.android", "tun0")
+        reconciler.onSnapshot(snap(5_000L, ssid = "Home", vpn = otherVpn))
+        runCurrent()
+
+        val stateAfterOpen = reconciler.state.value.engineState
+        assertTrue(stateAfterOpen is EngineState.Overridden)
+        assertEquals("home", (stateAfterOpen as EngineState.Overridden).overriddenRuleId)
+        assertEquals(otherVpn, stateAfterOpen.actualVpn)
+        assertTrue(stopper.stoppedPackages.isEmpty())
+        assertEquals(1, notifications.size)
+        assertEquals("NetPilot 已暂停自动控制", notifications.single().title)
+        assertEquals("检测到手动操作", logs.single().action)
+
+        // Once Wi-Fi changes and another rule matches, takeoverUnknownVpn = true takes over
+        advanceTimeBy(5_000)
+        reconciler.onSnapshot(
+            snap(10_000L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = otherVpn),
+        )
+        runCurrent()
+        assertEquals(listOf("com.wireguard.android"), stopper.stoppedPackages)
+    }
+
+    @Test
+    fun `switching directly from known VPN to unknown VPN on unchanged rule pauses in Overridden`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val stopper = FakeUnknownStopper()
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = stopper,
+            clock = { testScheduler.currentTime },
+            postCommandGraceMs = 1_500L,
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(Rule("mobile", "Mobile", true, WifiCondition.NoWifi, VpnTarget.Vpn("sfa"), debounceSeconds = 0)),
+                takeoverUnknownVpn = true,
+                automationEnabled = true,
+            ),
+        )
+
+        reconciler.onSnapshot(
+            snap(0L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Known("sfa", "io.nekohasekai.sfa", "tun0")),
+        )
+        runCurrent()
+        assertEquals(EngineState.Idle, reconciler.state.value.engineState)
+
+        advanceTimeBy(5_000)
+        reconciler.onSnapshot(
+            snap(5_000L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Unknown("com.wireguard.android", "tun0")),
+        )
+        runCurrent()
+
+        assertTrue(reconciler.state.value.engineState is EngineState.Overridden)
+        assertTrue(stopper.stoppedPackages.isEmpty())
+        assertEquals(0, sfa.startCalls)
+    }
+
+    @Test
+    fun `closing unknown VPN while yielding resumes automation instead of entering Overridden`() = runTest {
+        val sfa = FakeAdapter("sfa", "io.nekohasekai.sfa")
+        val reconciler = Reconciler(
+            scope = backgroundScope,
+            registry = VpnAdapterRegistry(listOf(sfa)),
+            unknownVpnStopper = FakeUnknownStopper(),
+            clock = { testScheduler.currentTime },
+            postCommandGraceMs = 1_500L,
+        )
+        reconciler.onConfigChanged(
+            AutomationConfig(
+                rules = listOf(Rule("mobile", "Mobile", true, WifiCondition.NoWifi, VpnTarget.Vpn("sfa"), debounceSeconds = 0)),
+                takeoverUnknownVpn = false,
+                automationEnabled = true,
+            ),
+        )
+
+        reconciler.onSnapshot(
+            snap(0L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.Unknown("com.wireguard.android", "tun0")),
+        )
+        runCurrent()
+        assertEquals("com.wireguard.android", reconciler.state.value.yieldingToUnknownVpn)
+        assertEquals(0, sfa.startCalls)
+
+        advanceTimeBy(5_000)
+        reconciler.onSnapshot(
+            snap(5_000L, wifiEnabled = false, wifiConnected = false, ssid = null, vpn = ActiveVpn.None),
+        )
+        runCurrent()
+        assertTrue(reconciler.state.value.engineState !is EngineState.Overridden)
+        assertEquals(1, sfa.startCalls)
+    }
 }
